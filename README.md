@@ -20,6 +20,9 @@ If you cannot find a solution, or would like some new feature to be implemented,
 
 ## Release history
 
+### Version 1.9.84
+- fix package for missing templates
+
 ### Version 1.9.83
 - fix issue 83 (charset for HTML export)
 - update HTML template-set and load from https://www.trapias.it/assets/TrelloExport/templates.json

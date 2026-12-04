@@ -278,8 +278,10 @@
 * Whatsnew for v. 1.9.83:
   - fix issue 83 (charset for HTML export)
   - update HTML template-set and load from https://www.trapias.it/assets/TrelloExport/templates.json
+  * Whatsnew for v. 1.9.84:
+  - fix package for missing templates #102
 */
-var VERSION = "1.9.83";
+var VERSION = "1.9.84";
 
 /**
  * Build optimized API URL parameters based on selected columns and export options
