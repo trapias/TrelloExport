@@ -1,5 +1,12 @@
 {
   "dependencies": {
     "jquery": "^3.6.4"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
+  },
+  "private": true,
+  "scripts": {
+    "test": "node --test --test-concurrency=4 \"tests/*.test.js\""
   }
 }
