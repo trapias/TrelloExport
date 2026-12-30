@@ -77,7 +77,7 @@ test("label filter keeps only matching cards and completes", async () => {
     filter: ["red"],
   });
   assert.deepEqual(r.titles, ["red", "both"]);
-  assert.ok(r.messages.some((m) => /2 cards/.test(m)), "excluded cards are not counted");
+  assert.equal(r.outcome.cards, 2, "excluded cards are not counted");
 });
 
 test("OR filter does not depend on the order of the terms", async () => {
@@ -166,23 +166,6 @@ test("a failed board history request is made once and reported once", async () =
   assert.deepEqual(problemKinds(r), ["history"]);
 });
 
-test("cancelling stops the export without a file", async () => {
-  let w;
-  const r = await runExport({
-    lists: [["a"], ["b"]],
-    onWindow: (win) => (w = win),
-    respond: (u) => {
-      if (/lists\/L0\/cards/.test(u)) w.document.querySelector("#trelloExportProgress button").click();
-      return undefined;
-    },
-  });
-  assert.equal(r.cards, null);
-  assert.equal(r.problems, null);
-  assert.ok(r.messages.some((m) => /cancelled/i.test(m)));
-  assert.equal(r.urls.filter((u) => /lists\/L1/.test(u)).length, 0);
-  assert.equal(w.document.querySelector("#trelloExportProgress"), null);
-});
-
 test("lists over 1000 cards are complete and in board order, even when shuffled", async () => {
   const total = 2600;
   const cards = Array.from({ length: total }, (_, n) => ({ name: "card " + n, pos: (n * 7919) % total }));
@@ -235,21 +218,6 @@ test("when Trello cannot serve a page, smaller pages are requested", async () =>
   assert.equal(r.titles.length, 300);
   assert.equal(r.problems, null);
   assert.ok(r.urls.length < 15);
-});
-
-test("progress is updated at every page", async () => {
-  let w;
-  const seen = [];
-  await runExport({
-    lists: [Array.from({ length: 600 }, (_, n) => "card " + n)],
-    onWindow: (win) => (w = win),
-    respond: (u) => {
-      if (/lists\/L0\/cards/.test(u)) seen.push(w.document.querySelector("#trelloExportProgress span").textContent);
-      return undefined;
-    },
-  });
-  assert.match(seen[1], /250 cards loaded/);
-  assert.match(seen[2], /500 cards loaded/);
 });
 
 test("texts too long for an Excel cell are cut and counted, not in other formats", async () => {

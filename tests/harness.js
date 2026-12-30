@@ -111,10 +111,8 @@ async function runExport(options) {
     return [];
   };
 
-  const api = exists("lib/trelloApi.js") ? read("lib/trelloApi.js") : "";
-  if (api) w.eval(api);
-  if (w.TrelloApi)
-    Object.assign(w.TrelloApi.config, { baseDelay: 1, rateLimitPause: 1, maxPerWindow: 1e9 });
+  for (const f of ["trelloApi.js", "exportSettings.js", "exportWindow.js"]) w.eval(read("lib/" + f));
+  Object.assign(w.TrelloApi.config, { baseDelay: 1, rateLimitPause: 1, maxPerWindow: 1e9 });
 
   w.__result = result;
   w.__o = o;
@@ -123,15 +121,23 @@ async function runExport(options) {
       exportboards = ["B1"]; exportlists = []; exportcards = [];
       filterListsNames = __o.filter; customFields = __o.definitions; idBoard = "B1";
       createMarkdownExport = () => {};
-      createExcelExport = async (cards) => { __result.cards = cards; __result.prefix = typeof exportFilePrefix === "function" ? exportFilePrefix() : ""; };
-      if (typeof confirmIncompleteExport === "function")
-        confirmIncompleteExport = async (p) => { __result.problems = p; return __o.onIncomplete; };
-      await loadData(__o.format, false, __o.comments, __o.checklists, false, 0, false, false,
+      createExcelExport = async (cards) => { __result.cards = cards; __result.prefix = exportFilePrefix(); };
+      createCSVExport = () => {};
+      if (__o.drive) {
+        window.__ui = { ExportWindow, open: TrelloExportOptions };
+        return;
+      }
+      ExportWindow.confirmIncomplete = async (p) => { __result.problems = p; return __o.onIncomplete; };
+      __result.outcome = await loadData(__o.format, false, __o.comments, __o.checklists, false, 0, false, false,
         __o.columns, __o.columns, "", __o.filterMode, __o.customFields, "", __o.and);
-      __result.cutTexts = typeof cutTexts === "undefined" ? null : cutTexts;
+      __result.cutTexts = cutTexts;
     })()`);
+  if (o.drive) {
+    await w.__ui.open();
+    await o.drive(w.document.querySelector("#trelloExportWindow").shadowRoot, w, result);
+  }
   result.titles = result.cards && Array.from(result.cards, (c) => c.title);
-  result.saidDone = result.messages.some((m) => /^notice: Done/.test(m));
+  result.saidDone = !!result.outcome && result.outcome.status === "done" && !result.outcome.incomplete;
   return result;
 }
 

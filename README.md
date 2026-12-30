@@ -20,14 +20,32 @@ If you cannot find a solution, or would like some new feature to be implemented,
 
 ## Release history
 
-### Version 1.9.85
+### Version 2.0.0
+
+**New export window**
+
+- everything in one window: choices, progress list by list, missing data and result
+- your last choices are ready when you open it: to repeat an export just click Export. What to export and the filter are remembered for each board
+- a sentence next to the Export button says what you are about to export, and highlights an active filter
+- light and dark theme, following Trello; usable from the keyboard
+- keep working in Trello while the export runs
+- search in columns, lists, boards and cards
+- comments and checklists are included by default
+- the TrelloExport item in Trello's menu looks like the other ones
+- a custom CSS is now used also with templates that have their own style
+
+**Large boards and reliability**
+
 - export lists with any number of cards: they are loaded in pages, no more error 403 or timeout on large lists
 - fix automatic retry after temporary Trello errors
 - when some data cannot be loaded, show what is missing and ask before downloading an incomplete file
-- fix filters on card and label name, and the OR condition with more than one term
 - faster export of comments and custom fields, loaded together with the cards
-- show progress and allow to cancel a running export
-- fix wrong or missing columns when changing "One row per each" between two exports
+- cancel a running export
+
+**Fixes**
+
+- fix filters on card and label name, and the OR condition with more than one term
+- fix wrong or missing columns when changing "One row per" between two exports
 - warn when a text is cut because of the Excel limit of 32767 characters per cell
 - fix HTML export with the default template set
 - use the local date in file names
@@ -560,8 +578,8 @@ If you want to install from source, just follow these steps:
 1. From a board, click to show the menu in right sidebar
 2. Click on Share, print, and export...
 3. Click on TrelloExport
-4. Choose options for export
-5. Click "Export", wait for the process to complete and you get your file downloaded.
+4. Check the options: the last ones you used are already selected
+5. Click "Export". You can keep working in Trello until the file is downloaded.
 
 ## Credits
 

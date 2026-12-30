@@ -1,6 +1,6 @@
 {
   "name": "TrelloExport",
-  "version": "1.9.85",
+  "version": "2.0.0",
   "manifest_version": 3,
   "description": "TrelloExport (Trello Export) allows to export Trello boards to Excel spreadsheets, HTML with Twig templates, Markdown, OPML and CSV.",
   "icons": { "128": "icons/trelloexport_128.png" },
@@ -8,12 +8,7 @@
     {
       "matches": ["https://trello.com/*"],
       "css": [
-        "lib/jquery.growl.css",
-        "lib/zebra/css/flat/zebra_dialog.css",
-        "lib/bootstrap-multiselect/bootstrap-multiselect.css",
-        "lib/tooltip.css",
-        "lib/tingle.min.css",
-        "lib/trelloexport.css"
+        "lib/jquery.growl.css"
       ],
       "js": [
         "lib/jquery.min.js",
@@ -22,14 +17,12 @@
         "lib/js-xlsx/xlsx.full.min.js",
         "lib/linq.min.js",
         "lib/jquery.growl.js",
-        "lib/zebra/zebra_dialog.js",
         "lib/datediff.js",
         "lib/showdown.min.js",
-        "lib/bootstrap-multiselect/bootstrap-multiselect.js",
-        "lib/tooltip.js",
         "lib/twig.min.js",
-        "lib/tingle.min.js",
         "lib/trelloApi.js",
+        "lib/exportSettings.js",
+        "lib/exportWindow.js",
         "trelloexport.js",
         "lib/injectTrelloExporter.js"
       ]
@@ -37,7 +30,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["templates/*.twig", "templates/*.css"],
+      "resources": ["templates/*.twig", "templates/*.css", "icons/bridge24.png"],
       "matches": ["https://trello.com/*"]
     }
   ],
