@@ -20,6 +20,18 @@ If you cannot find a solution, or would like some new feature to be implemented,
 
 ## Release history
 
+### Version 1.9.85
+- export lists with any number of cards: they are loaded in pages, no more error 403 or timeout on large lists
+- fix automatic retry after temporary Trello errors
+- when some data cannot be loaded, show what is missing and ask before downloading an incomplete file
+- fix filters on card and label name, and the OR condition with more than one term
+- faster export of comments and custom fields, loaded together with the cards
+- show progress and allow to cancel a running export
+- fix wrong or missing columns when changing "One row per each" between two exports
+- warn when a text is cut because of the Excel limit of 32767 characters per cell
+- fix HTML export with the default template set
+- use the local date in file names
+
 ### Version 1.9.84
 - fix package for missing templates
 

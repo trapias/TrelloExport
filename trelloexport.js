@@ -280,8 +280,19 @@
   - update HTML template-set and load from https://www.trapias.it/assets/TrelloExport/templates.json
   * Whatsnew for v. 1.9.84:
   - fix package for missing templates #102
+* Whatsnew for v. 1.9.85:
+  - load lists with any number of cards, in pages of 250 (or less, when Trello cannot answer)
+  - fix automatic retry: data received after an error is now used
+  - ask before downloading an incomplete file, listing what is missing
+  - fix filters on card and label name, and the OR condition with more terms
+  - comments and custom fields are loaded together with the cards
+  - show progress, with a button to cancel the export
+  - fix wrong or missing columns when changing "one row per each" between two exports
+  - warn when a text is cut because of the Excel limit
+  - fix HTML export with the default template set
+  - use the local date in file names
 */
-var VERSION = "1.9.84";
+var VERSION = "1.9.85";
 
 /**
  * Build optimized API URL parameters based on selected columns and export options
@@ -316,7 +327,8 @@ function buildOptimizedApiParams(
     return {
       fields: "all",
       params:
-        "&checklists=all&members=true&member_fields=fullName,username&attachments=true&actions=commentCard,copyCommentCard,updateCheckItemStateOnCard",
+        "&checklists=all&members=true&member_fields=fullName,username&attachments=true&actions=commentCard,copyCommentCard,updateCheckItemStateOnCard&actions_limit=" +
+        dataLimit,
     };
   }
 
@@ -376,7 +388,8 @@ function buildOptimizedApiParams(
   }
 
   if (actionsNeeded.length > 0) {
-    additionalParams += "&actions=" + actionsNeeded.join(",");
+    additionalParams +=
+      "&actions=" + actionsNeeded.join(",") + "&actions_limit=" + dataLimit;
   }
 
   console.log(
@@ -462,6 +475,7 @@ function CleanLocalStorage() {
   localStorage.TrelloExportTwigTemplate = "";
   localStorage.TrelloExportTwigTemplatesURL = "";
   localStorage.TrelloExportSelectedColumns = "";
+  localStorage.TrelloExportHiddenColumns = "";
   $.growl({
     title: "TrelloExport",
     message:
@@ -551,9 +565,6 @@ var $,
   xlsx,
   ArrayBuffer,
   Uint8Array,
-  actionsCreateCard = [],
-  actionsMoveCard = [],
-  actionsCommentCard = [],
   idBoard,
   nProcessedBoards = 0,
   nProcessedLists = 0,
@@ -566,9 +577,9 @@ var $,
   exportcards = [],
   nameListDone = "Done",
   filterListsNames = [],
-  pageSize = 25, // cfr https://trello.com/c/8MJOLSCs/10-limit-actions-for-cards-requests
+  cardsPageSize = 250, // cards per request: with 700 or more Trello times out
+  MINCARDSPAGESIZE = 25,
   customFields = [];
-var allColumns = null;
 
 function sheet_from_array_of_arrays(data, opts) {
   var ws = {};
@@ -651,184 +662,329 @@ if (!String.prototype.endsWith) {
   };
 }
 
-async function getCommentCardActions(boardID, idCard) {
-  for (var n = 0; n < actionsCommentCard.length; n++) {
-    if (actionsCommentCard[n].card === idCard) {
-      var query = Enumerable.From(actionsCommentCard[n].data)
-        .Where(function (x) {
-          if (x.data.card) {
-            return x.data.card.id == idCard;
-          }
-        })
-        .OrderByDescending(function (x) {
-          return x.date;
-        })
-        .ToArray();
-      return query.length > 0 ? query : false;
-    }
-  }
+// What could not be loaded during the current export: { kind, name, count }
+var exportProblems = [];
 
-  try {
-    const actionsData = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url:
-        "https://trello.com/1/card/" +
-        idCard +
-        "/actions?filter=commentCard,copyCommentCard&limit=" +
-        dataLimit,
-      // url:'https://trello.com/1/boards/' + boardID + '/actions?filter=commentCard,copyCommentCard&limit=' + dataLimit,
-      dataType: "json",
+function reportProblem(kind, name, error) {
+  if (error && error.cancelled) throw error;
+  console.error("[TrelloExport] Missing data: " + kind + " " + name, error);
+  var known = exportProblems.find(function (p) {
+    return p.kind === kind && p.name === name;
+  });
+  if (known) known.count++;
+  else
+    exportProblems.push({
+      kind: kind,
+      name: name,
+      count: 1,
+      status: error && error.status,
     });
+}
 
-    var a = {
-      card: idCard,
-      data: actionsData,
-    };
-    actionsCommentCard.push(a);
-
-    var selectedActions = null;
-    for (var i = 0; i < actionsCommentCard.length; i++) {
-      if (actionsCommentCard[i].card === idCard) {
-        selectedActions = actionsCommentCard[i].data;
-        break;
-      }
-    }
-    var query2 = Enumerable.From(selectedActions)
-      .Where(function (x) {
-        if (x.data.card) {
-          return x.data.card.id == idCard;
-        }
-      })
-      .OrderByDescending(function (x) {
-        return x.date;
-      })
-      .ToArray();
-    return query2.length > 0 ? query2 : false;
-  } catch (error) {
-    console.error("Error fetching comment card actions:", error);
-    return false;
+function describeProblem(problem) {
+  var status = problem.status ? " (error " + problem.status + ")" : "";
+  switch (problem.kind) {
+    case "board":
+      return 'Board "' + problem.name + '" could not be read' + status;
+    case "list":
+      return 'List "' + problem.name + '": cards are missing' + status;
+    case "comments":
+      return (
+        'List "' + problem.name + '": comments missing for ' +
+        problem.count + " card(s)" + status
+      );
+    case "customFields":
+      return (
+        'List "' + problem.name + '": custom fields missing for ' +
+        problem.count + " card(s)" + status
+      );
+    case "otherBoardFields":
+      return (
+        'Board "' + problem.name +
+        '": its custom fields are not exported, only those of the open board are'
+      );
+    case "members":
+      return problem.count + " checklist member name(s) missing" + status;
+    case "history":
+      return (
+        'Board "' + problem.name +
+        '": card history incomplete, "created by" or "done" data may be missing' +
+        status
+      );
+    default:
+      return problem.name + status;
   }
 }
 
-async function getCreateCardAction(boardID, idCard) {
-  for (var n = 0; n < actionsCreateCard.length; n++) {
-    if (actionsCreateCard[n].board === boardID) {
-      var query = Enumerable.From(actionsCreateCard[n].data)
-        .Where(function (x) {
-          if (x.data.card) {
-            return x.data.card.id == idCard;
-          }
-        })
-        .ToArray();
-      return query.length > 0 ? query[0] : false;
-    }
-  }
-
-  try {
-    const actionsData = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url:
-        "https://trello.com/1/boards/" +
-        boardID +
-        "/actions?filter=createCard&limit=" +
-        dataLimit,
-      dataType: "json",
+// Asks whether to download the file although some data is missing.
+function confirmIncompleteExport(problems) {
+  return new Promise(function (resolve) {
+    var answer = false;
+    var modal = new tingle.modal({
+      footer: true,
+      stickyFooter: false,
+      closeMethods: ["button", "escape"],
+      cssClass: ["TrelloExport"],
+      onClose: function () {
+        resolve(answer);
+        setTimeout(function () {
+          modal.destroy();
+        }, 0);
+      },
     });
+    var content = $("<div>").append(
+      $("<h3>").text("Some data could not be loaded"),
+      $("<p>").text("The exported file would be missing:"),
+      $("<ul>").append(
+        problems.map(function (p) {
+          return $("<li>").text(describeProblem(p));
+        }),
+      ),
+      $("<p>").text(
+        "You can wait a minute and try again, export fewer lists, or download the incomplete file.",
+      ),
+    );
+    modal.setContent(content[0]);
+    modal.addFooterBtn("Cancel", "tingle-btn tingle-btn--default", function () {
+      modal.close();
+    });
+    modal.addFooterBtn(
+      "Download incomplete file",
+      "tingle-btn tingle-btn--trelloexport tingle-btn--pull-right",
+      function () {
+        answer = true;
+        modal.close();
+      },
+    );
+    modal.open();
+  });
+}
 
-    var a = {
-      board: boardID,
-      data: actionsData,
-    };
-    actionsCreateCard.push(a);
+// Small box with the progress of the export and a button to cancel it.
+var exportProgress = {
+  show: function () {
+    this.hide();
+    $("<div id='trelloExportProgress' role='status'>")
+      .append(
+        $("<span>").text("TrelloExport: loading data..."),
+        $("<button type='button'>")
+          .text("Cancel")
+          .on("click", function () {
+            $(this).prop("disabled", true);
+            TrelloApi.cancel();
+          }),
+      )
+      .appendTo(document.body);
+  },
+  update: function (text) {
+    $("#trelloExportProgress span").text("TrelloExport: " + text);
+  },
+  hide: function () {
+    $("#trelloExportProgress").remove();
+  },
+};
 
-    var selectedActions = null;
-    // get the right actions for board
-    for (var i = 0; i < actionsCreateCard.length; i++) {
-      if (actionsCreateCard[i].board === boardID) {
-        selectedActions = actionsCreateCard[i].data;
-        break;
-      }
-    }
-    var query2 = Enumerable.From(selectedActions)
-      .Where(function (x) {
-        if (x.data.card) {
-          return x.data.card.id == idCard;
-        }
-      })
-      .ToArray();
-    return query2.length > 0 ? query2[0] : false;
-  } catch (error) {
-    console.error("Error fetching create card action:", error);
-    return false;
+// Texts cut during the current export because Excel cells cannot hold them.
+var cutTexts = 0;
+
+function fitCell(text) {
+  if (text.length <= MAXCHARSPERCELL) return text;
+  cutTexts++;
+  return text.substring(0, MAXCHARSPERCELL);
+}
+
+function exportFilePrefix() {
+  return exportProblems.length > 0
+    ? "TrelloExport_INCOMPLETE_"
+    : "TrelloExport_";
+}
+
+// The only "finished" message, shown after the file has been created.
+function notifyExported(type, fileName) {
+  console.log("Done exporting " + fileName);
+  if (exportProblems.length > 0) {
+    $.growl.warning({
+      title: "TrelloExport",
+      message: "Incomplete export. Downloading " + type + " file " + fileName,
+      duration: 15000,
+    });
+  } else {
+    $.growl.notice({
+      title: "TrelloExport",
+      message: "Done. Downloading " + type + " file " + fileName,
+      fixed: false,
+    });
+  }
+  if (cutTexts > 0) {
+    $.growl.warning({
+      title: "TrelloExport",
+      message:
+        cutTexts +
+        " text(s) were cut: an Excel cell holds at most " +
+        MAXCHARSPERCELL +
+        " characters. Export to CSV to get them in full.",
+      duration: 15000,
+    });
   }
 }
 
-async function getMoveCardAction(boardID, idCard, nameList) {
-  //console.log('getMoveCardAction ' + idCard + ' to list ' + nameList);
-  for (var n = 0; n < actionsMoveCard.length; n++) {
-    if (actionsMoveCard[n].board === boardID) {
-      var query = Enumerable.From(actionsMoveCard[n].data)
-        .Where(function (x) {
-          if (x.data.card && x.data.listAfter) {
-            if (x.data.card.id == idCard)
-              return (
-                x.data.card.id == idCard &&
-                x.data.listAfter.name
-                  .toLowerCase()
-                  .stringContains(nameList.trim().toLowerCase())
-              );
-            //return x.data.card.id == idCard && x.data.listAfter.name == nameList;
-          }
-        })
-        .OrderByDescending(function (x) {
-          return x.date;
-        })
-        .ToArray();
-      //console.log('query.length: ' + query.length);
-      return query.length > 0 ? query[0] : false;
-    }
-  }
-
-  try {
-    const actionsData = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url:
-        "https://trello.com/1/boards/" +
-        boardID +
-        "/actions?filter=updateCard&limit=" +
-        dataLimit,
-      dataType: "json",
+/**
+ * True when the texts match the filter terms: any term (OR) or all of them (AND).
+ * Without terms everything matches.
+ */
+function matchesFilter(texts, terms, matchAll) {
+  var wanted = terms
+    .map(function (t) {
+      return t.trim().toLowerCase();
+    })
+    .filter(function (t) {
+      return t !== "";
     });
+  if (wanted.length === 0) return true;
+  var found = function (term) {
+    return texts.some(function (text) {
+      return (text || "").toLowerCase().includes(term);
+    });
+  };
+  return matchAll ? wanted.every(found) : wanted.some(found);
+}
 
-    var a = {
-      board: boardID,
-      data: actionsData,
-    };
-    actionsMoveCard.push(a);
-
-    var selectedActions = null;
-    // get the right actions for board
-    for (var i = 0; i < actionsMoveCard.length; i++) {
-      if (actionsMoveCard[i].board === boardID) {
-        selectedActions = actionsMoveCard[i].data;
-        break;
-      }
-    }
-    var query2 = Enumerable.From(selectedActions)
-      .Where(function (x) {
-        if (x.data.card && x.data.listAfter) {
-          return x.data.card.id == idCard && x.data.listAfter.name == nameList;
-        }
-      })
-      .OrderByDescending(function (x) {
-        return x.date;
-      })
-      .ToArray();
-    return query2.length > 0 ? query2[0] : false;
-  } catch (error) {
-    console.error("Error fetching move card action:", error);
-    return false;
+// Reads every action, following Trello's pages of 1000 (newest first).
+async function getAllActions(url) {
+  var all = [],
+    seen = new Set(),
+    before = "";
+  while (true) {
+    const page = await TrelloApi.get(url + "&limit=" + dataLimit + before);
+    var fresh = page.filter(function (a) {
+      return !seen.has(a.id);
+    });
+    fresh.forEach(function (a) {
+      seen.add(a.id);
+    });
+    all = all.concat(fresh);
+    if (page.length < dataLimit) return all;
+    if (fresh.length === 0) throw new Error("Trello returned the same page twice");
+    before = "&before=" + page[page.length - 1].id;
   }
+}
+
+/**
+ * Reads every card of a list, in board order.
+ * Each page holds the most recently created cards, sorted by position: the cursor
+ * must be the oldest card of the page (ids start with the creation time), because
+ * using the last one would skip cards.
+ */
+async function getAllCards(url, onPage) {
+  var all = [],
+    seen = new Set(),
+    before = "",
+    size = cardsPageSize;
+  while (true) {
+    var page;
+    try {
+      page = await TrelloApi.get(
+        url + "&limit=" + size + before,
+        size > MINCARDSPAGESIZE,
+      );
+    } catch (error) {
+      if (size <= MINCARDSPAGESIZE || !TrelloApi.isTooHeavy(error)) throw error;
+      size = Math.max(MINCARDSPAGESIZE, Math.floor(size / 2));
+      console.warn("[TrelloExport] Request too heavy, now " + size + " cards");
+      continue;
+    }
+    var fresh = page.filter(function (c) {
+      return !seen.has(c.id);
+    });
+    fresh.forEach(function (c) {
+      seen.add(c.id);
+    });
+    all = all.concat(fresh);
+    if (onPage) onPage(all.length);
+    if (page.length < size) break;
+    if (fresh.length === 0) throw new Error("Trello returned the same page twice");
+    var oldest = page.reduce(function (min, c) {
+      return c.id < min ? c.id : min;
+    }, page[0].id);
+    before = "&before=" + oldest;
+  }
+  return all.sort(function (a, b) {
+    return a.pos - b.pos;
+  });
+}
+
+function newestFirst(a, b) {
+  return a.date < b.date ? 1 : a.date > b.date ? -1 : 0;
+}
+
+async function getCommentCardActions(card) {
+  var isComment = function (x) {
+    return (
+      (x.type === "commentCard" || x.type === "copyCommentCard") &&
+      x.data.card &&
+      x.data.card.id == card.id
+    );
+  };
+  var comments = (card.actions || []).filter(isComment);
+  // The comments come with the card. Ask for them again only when some are missing
+  // according to the card badge, or when the badge is not available.
+  if (!card.badges || !(comments.length >= card.badges.comments)) {
+    const actions = await getAllActions(
+      "https://trello.com/1/card/" +
+        card.id +
+        "/actions?filter=commentCard,copyCommentCard",
+    );
+    comments = actions.filter(isComment);
+  }
+  return comments.sort(newestFirst);
+}
+
+// Board actions of one type, grouped by card id. Loaded once per board and export.
+function getBoardActions(cache, boardID, boardName, filter) {
+  var key = boardID + filter;
+  if (!cache.has(key)) {
+    cache.set(
+      key,
+      getAllActions(
+        "https://trello.com/1/boards/" + boardID + "/actions?filter=" + filter,
+      )
+        .catch(function (error) {
+          reportProblem("history", boardName, error);
+          return [];
+        })
+        .then(function (actions) {
+          var byCard = new Map();
+          actions.sort(newestFirst).forEach(function (a) {
+            if (!a.data.card) return;
+            if (!byCard.has(a.data.card.id)) byCard.set(a.data.card.id, []);
+            byCard.get(a.data.card.id).push(a);
+          });
+          return byCard;
+        }),
+    );
+  }
+  return cache.get(key);
+}
+
+async function getCreateCardAction(cache, boardID, boardName, idCard) {
+  const byCard = await getBoardActions(cache, boardID, boardName, "createCard");
+  return (byCard.get(idCard) || [])[0] || false;
+}
+
+async function getMoveCardAction(cache, boardID, boardName, idCard, nameList) {
+  const byCard = await getBoardActions(
+    cache,
+    boardID,
+    boardName,
+    "updateCard:idList",
+  );
+  return (
+    (byCard.get(idCard) || []).find(function (a) {
+      return (
+        a.data.listAfter && matchesFilter([a.data.listAfter.name], [nameList])
+      );
+    }) || false
+  );
 }
 
 function searchupdateCheckItemStateOnCardAction(checkitemid, actions) {
@@ -924,18 +1080,12 @@ async function TrelloExportOptions() {
       });
     }
 
+    migrateSavedColumns(columnHeadings);
+
     // https://github.com/davidstutz/bootstrap-multiselect
     var options = [];
     for (var x = 0; x < columnHeadings.length; x++) {
-      var isSelected = "selected";
-      // 1.9.54 saved selected columns
-      if (localStorage.TrelloExportSelectedColumns) {
-        isSelected = "";
-        var savedOptions = localStorage.TrelloExportSelectedColumns.split(",");
-        if ($.inArray(columnHeadings[x], savedOptions) > -1) {
-          isSelected = "selected";
-        }
-      }
+      var isSelected = isColumnSelected(columnHeadings[x]) ? "selected" : "";
       var o =
         '<option value="' +
         columnHeadings[x] +
@@ -1080,9 +1230,12 @@ async function TrelloExportOptions() {
           initializeModal();
         }, 100);
       },
-      // onClose: function() {
-      //     // console.log('modal closed');
-      // },
+      onClose: function () {
+        // Left in the page, its fields would be read together with those of the next one
+        setTimeout(function () {
+          modal.destroy();
+        }, 0);
+      },
       beforeClose: function () {
         return true; // close the modal
         // return false; // nothing happens
@@ -1190,10 +1343,8 @@ async function TrelloExportOptions() {
             break;
         }
 
-        if (allColumns === null) {
-          allColumns = $("#selectedColumns option");
-        }
-        //var allColumns = $('#selectedColumns option');
+        // read at every export: the columns depend on the "one row per each" option
+        var allColumns = $("#selectedColumns option");
         //console.log('allColumns = ' + JSON.stringify(allColumns));
         var selectedColumns = [];
         var selectedOptions = $("#selectedColumns option:selected");
@@ -1201,7 +1352,14 @@ async function TrelloExportOptions() {
           selectedColumns.push(this.value);
         });
         // save selectedColumns
-        localStorage.TrelloExportSelectedColumns = selectedColumns;
+        saveSelectedColumns(
+          allColumns
+            .map(function () {
+              return this.value;
+            })
+            .get(),
+          selectedColumns,
+        );
 
         var css = $("#trelloExportCss").val();
         if (!css.startsWith("chrome")) {
@@ -1265,6 +1423,7 @@ async function TrelloExportOptions() {
             includeSelectAllOption: true,
             onSelectAll: function () {
               localStorage.TrelloExportSelectedColumns = "";
+              localStorage.TrelloExportHiddenColumns = "";
             },
           });
 
@@ -1542,6 +1701,48 @@ async function TrelloExportOptions() {
   return false; // close dialog
 }
 
+/**
+ * Columns the user has excluded. Remembering these, and not the selected ones, keeps
+ * selected the columns that appear later (custom fields, "one row per each" options).
+ */
+function getHiddenColumns() {
+  try {
+    return JSON.parse(localStorage.TrelloExportHiddenColumns || "[]");
+  } catch (error) {
+    return [];
+  }
+}
+
+function isColumnSelected(name) {
+  return getHiddenColumns().indexOf(name) === -1;
+}
+
+function saveSelectedColumns(available, selected) {
+  var hidden = getHiddenColumns()
+    .filter(function (name) {
+      return available.indexOf(name) === -1;
+    })
+    .concat(
+      available.filter(function (name) {
+        return selected.indexOf(name) === -1;
+      }),
+    );
+  localStorage.TrelloExportHiddenColumns = JSON.stringify(hidden);
+  localStorage.TrelloExportSelectedColumns = selected;
+}
+
+// Up to 1.9.84 only the selected columns were saved: keep that choice.
+function migrateSavedColumns(standardColumns) {
+  if (
+    localStorage.TrelloExportHiddenColumns === undefined &&
+    localStorage.TrelloExportSelectedColumns
+  )
+    saveSelectedColumns(
+      standardColumns,
+      localStorage.TrelloExportSelectedColumns.split(","),
+    );
+}
+
 async function setColumnHeadings(asrowsMode) {
   var columnHeadings = [];
 
@@ -1697,17 +1898,8 @@ async function setColumnHeadings(asrowsMode) {
   }
   var ColumnOptions = [];
 
-  isSelected = "selected";
   for (var x = 0; x < columnHeadings.length; x++) {
-    if (localStorage.TrelloExportSelectedColumns) {
-      isSelected = "";
-      var savedOptions = localStorage.TrelloExportSelectedColumns.split(",");
-      if ($.inArray(columnHeadings[x], savedOptions) > -1) {
-        isSelected = "selected";
-        // console.log('2ADD COLUMN ' + columnHeadings[x]);
-        // options.push(columnHeadings[x]);
-      }
-    }
+    var isSelected = isColumnSelected(columnHeadings[x]) ? "selected" : "";
     var o =
       '<option value="' +
       columnHeadings[x] +
@@ -1730,6 +1922,7 @@ async function setColumnHeadings(asrowsMode) {
           includeSelectAllOption: true,
           onSelectAll: function () {
             localStorage.TrelloExportSelectedColumns = "";
+            localStorage.TrelloExportHiddenColumns = "";
           },
         });
 
@@ -1762,45 +1955,42 @@ async function setColumnHeadings(asrowsMode) {
 // append custom fields to column headings
 async function loadCustomFields(columnHeadings) {
   try {
-    const pdata = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: "https://trello.com/1/boards/" + idBoard + "/customfields",
-      dataType: "json",
+    const pdata = await TrelloApi.get(
+      "https://trello.com/1/boards/" + idBoard + "/customfields",
+    );
+    pdata.forEach(function (field) {
+      customFields.push(field);
+      columnHeadings.push(field.name);
     });
-
-    if (pdata !== undefined) {
-      for (var f = 0; f < pdata.length; f++) {
-        // console.log(JSON.stringify(pdata[f]));
-        customFields.push(pdata[f]);
-        columnHeadings.push(pdata[f].name);
-      }
-    }
   } catch (error) {
     console.error("Error loading custom fields:", error);
+    $.growl.error({
+      title: "TrelloExport",
+      message: "The custom fields of this board could not be loaded",
+    });
   }
 }
 
-async function loadCardCustomFields(cardID) {
+// Values of the custom fields of a card, for the fields known to the export.
+async function loadCardCustomFields(card, boardName) {
+  // normally included in the card itself (customFieldItems=true)
+  const items =
+    card.customFieldItems ||
+    (await TrelloApi.get(
+      "https://trello.com/1/cards/" + card.id + "/customFieldItems",
+    ));
   var rc = [];
-
-  try {
-    const pdata = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: "https://trello.com/1/cards/" + cardID + "/customFieldItems",
-      dataType: "json",
+  items.forEach(function (dv) {
+    var known = customFields.some(function (cf) {
+      return cf.id === dv.idCustomField;
     });
-
-    pdata.forEach(function (dv) {
-      var theValue = dv.value;
-      if (!theValue) theValue = dv.idValue;
-
-      var oVal = lookupCustomDataValue(dv.idCustomField, theValue);
-      rc.push({ colName: oVal.name, value: oVal.value });
-    });
-  } catch (error) {
-    console.error("Error loading card custom fields:", error);
-  }
-
+    if (!known) {
+      reportProblem("otherBoardFields", boardName);
+      return;
+    }
+    var oVal = lookupCustomDataValue(dv.idCustomField, dv.value || dv.idValue);
+    if (oVal) rc.push({ colName: oVal.name, value: oVal.value });
+  });
   return rc;
 }
 
@@ -1868,10 +2058,7 @@ async function getalllistsinboard() {
   var bexportArchived = $("#exportArchived").is(":checked");
 
   try {
-    const data = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: apiURL,
-    });
+    const data = await TrelloApi.get(apiURL);
     // console.log('DATA:' + JSON.stringify(data));
     // console.log('DATA:' + JSON.stringify(data));
     $.each(data.lists, function (key, list) {
@@ -1908,11 +2095,7 @@ async function getorganizations() {
   var orgID = []; //[{ id: null, displayName: 'Private Boards' }];
 
   try {
-    const data = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: apiURL,
-      timeout: 10000, // 10 second timeout
-    });
+    const data = await TrelloApi.get(apiURL);
     $.each(data, function (key, org) {
       orgID.push({ id: org.id, displayName: org.displayName });
     });
@@ -1939,10 +2122,7 @@ async function getorganizationid() {
   var orgID = "";
 
   try {
-    const data = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: apiURL,
-    });
+    const data = await TrelloApi.get(apiURL);
     //console.log('DATA:' + JSON.stringify(data));
     orgID = data.idOrganization;
   } catch (error) {
@@ -1985,11 +2165,7 @@ async function getallboards() {
     }
 
     try {
-      const data = await $.ajax({
-        headers: { "x-trello-user-agent-extension": "TrelloExport" },
-        url: apiURL,
-        timeout: 10000, // 10 second timeout
-      });
+      const data = await TrelloApi.get(apiURL);
 
       var bexportArchived = $("#exportArchived").is(":checked");
       for (var i = 0; i < data.length; i++) {
@@ -2042,10 +2218,7 @@ async function getBoardData(id) {
   var bData = "";
 
   try {
-    const data = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: apiURL,
-    });
+    const data = await TrelloApi.get(apiURL);
     //console.log('DATA:' + JSON.stringify(data));
     bData = data;
   } catch (error) {
@@ -2066,14 +2239,11 @@ async function getallcardsinlist(listid) {
   var apiURL =
     "https://trello.com/1/lists/" +
     listid +
-    "/cards?fields=idShort,name,closed";
+    "/cards?fields=idShort,name,closed,pos";
   var sHtml = "";
 
   try {
-    const data = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: apiURL,
-    });
+    const data = await getAllCards(apiURL);
     var bexportArchived = $("#exportArchived").is(":checked");
 
     // console.log('Got cards: ' + JSON.stringify(data));
@@ -2118,28 +2288,22 @@ function extractFloat(str, regex, groupIndex) {
   return value;
 }
 
-async function getMember(id) {
-  var apiURL = "https://trello.com/1/members/" + id;
-  var bData = "";
-
-  try {
-    const data = await $.ajax({
-      headers: { "x-trello-user-agent-extension": "TrelloExport" },
-      url: apiURL,
-    });
-    bData = data;
-    // console.log(JSON.stringify(data));
-  } catch (error) {
-    console.error("getMember error: ", error);
-    $.growl.error({
-      title: "TrelloExport",
-      message:
-        error.statusText + " " + error.status + ": " + error.responseText,
-      fixed: true,
-    });
+async function getMember(cache, id) {
+  if (!cache.has(id)) {
+    try {
+      cache.set(
+        id,
+        await TrelloApi.get(
+          "https://trello.com/1/members/" + id + "?fields=fullName,username",
+        ),
+      );
+    } catch (error) {
+      cache.set(id, null);
+      // 404: the member no longer exists, there is no name to export
+      if (error.status !== 404) reportProblem("members", "", error);
+    }
   }
-
-  return bData;
+  return cache.get(id);
 }
 
 async function loadData(
@@ -2176,6 +2340,25 @@ async function loadData(
     bExportAttachments,
   );
 
+  exportProblems = [];
+  cutTexts = 0;
+  TrelloApi.reset();
+  var memberCache = new Map(),
+    boardActions = new Map();
+  // Excel and CSV only need the board history when a column uses it
+  var needsColumn = function (names) {
+    return (
+      (exportFormat !== "XLSX" && exportFormat !== "CSV") ||
+      selectedColumns.length === 0 ||
+      names.some(function (name) {
+        return selectedColumns.indexOf(name) !== -1;
+      })
+    );
+  };
+  var needsCreator = needsColumn(["CreatedBy"]),
+    needsDone = needsColumn(["Done", "DoneBy", "DoneTime"]);
+  if (bExportCustomFields) apiParams.params += "&customFieldItems=true";
+
   // issue #83: enable GitHub-Flavored Markdown options so code blocks, tables, strikethrough,
   // task lists and single line breaks render the way Trello itself displays card markdown.
   var converter = new showdown.Converter({
@@ -2186,10 +2369,7 @@ async function loadData(
     simpleLineBreaks: true,
   });
 
-  $.growl({
-    title: "TrelloExport",
-    message: "Loading data, please wait...",
-  });
+  exportProgress.show();
 
   // Small delay to show the message
   await new Promise((resolve) => setTimeout(resolve, 100));
@@ -2229,6 +2409,10 @@ async function loadData(
       idBoard = exportboards[iBoard];
 
       var boardData = await getBoardData(idBoard);
+      if (!boardData) {
+        reportProblem("board", idBoard);
+        continue;
+      }
       var boardName = boardData.name;
       var orgName = "";
       if (oOrganizations) {
@@ -2248,10 +2432,7 @@ async function loadData(
         "/lists?fields=name,closed&filter=all"; //"?lists=all&cards=all&card_fields=all&card_checklists=all&members=all&member_fields=all&membersInvited=all&checklists=all&organization=true&organization_fields=all&fields=all&actions=commentCard%2CcopyCommentCard%2CupdateCheckItemStateOnCard&card_attachments=true";
 
       try {
-        const data = await $.ajax({
-          headers: { "x-trello-user-agent-extension": "TrelloExport" },
-          url: apiURL,
-        });
+        const data = await TrelloApi.get(apiURL);
 
         console.log("DONE: got " + data.length + " lists");
 
@@ -2283,29 +2464,10 @@ async function loadData(
 
           // 1.9.14: filter lists by name
           if (shouldProcessList) {
-            var accept = true,
-              nListAccepted = 0;
-            if (filterListsNames.length > 0 && filterMode === "List") {
-              for (var y = 0; y < filterListsNames.length; y++) {
-                if (
-                  !listName
-                    .toLowerCase()
-                    .stringContains(filterListsNames[y].trim().toLowerCase())
-                ) {
-                  accept = false;
-                } else {
-                  accept = true;
-                  nListAccepted++;
-                  // break;
-                }
-              }
-            }
-            if (chkANDORFilter && filterMode === "List") {
-              // AND filter: must match all filters
-              if (nListAccepted < filterListsNames.length) accept = false;
-              else accept = true;
-            }
-            if (!accept) {
+            if (
+              filterMode === "List" &&
+              !matchesFilter([listName], filterListsNames, chkANDORFilter)
+            ) {
               console.log("skipping not accepted list " + listName);
               shouldProcessList = false;
             }
@@ -2324,8 +2486,6 @@ async function loadData(
             var processedCardIds = {}; // Track cards we've already seen
 
             // Only process cards if the list should be processed
-            // Note: Pagination with 'before' doesn't work well for /lists/{id}/cards endpoint
-            // We'll get all cards in one request instead
             readCards = 0;
 
             try {
@@ -2333,15 +2493,18 @@ async function loadData(
               var cardsApiUrl =
                 "https://trello.com/1/lists/" +
                 list_id +
-                "/cards?limit=1000&filter=all&fields=" +
+                "/cards?filter=all&fields=" +
                 apiParams.fields +
                 apiParams.params;
 
-              const datacards = await $.ajax({
-                headers: { "x-trello-user-agent-extension": "TrelloExport" },
-                url: cardsApiUrl,
-                timeout: 60000,
-              });
+              const datacards = await getAllCards(
+                cardsApiUrl,
+                function (loaded) {
+                  exportProgress.update(
+                    'list "' + listName + '", ' + loaded + " cards loaded",
+                  );
+                },
+              );
 
               readCards = datacards.length;
               console.log(
@@ -2377,33 +2540,22 @@ async function loadData(
                     }
                   }
 
-                  var accept = true,
-                    nCardAccepted = 0;
-                  if (filterListsNames.length > 0 && filterMode === "Card") {
-                    for (var y = 0; y < filterListsNames.length; y++) {
-                      if (
-                        !card.name
-                          .toLowerCase()
-                          .stringContains(
-                            filterListsNames[y].trim().toLowerCase(),
-                          )
-                      ) {
-                        accept = false;
-                      } else {
-                        accept = true;
-                        nCardAccepted++;
-                        // break;
-                      }
-                    }
-                  }
-                  if (chkANDORFilter && filterMode === "Card") {
-                    // AND filter: must match all filters
-                    if (nCardAccepted < filterListsNames.length) accept = false;
-                    else accept = true;
-                  }
-                  if (!accept) {
-                    console.log("skipping card " + card.name);
-                    return true;
+                  // filter by card or label name, before counting the card
+                  if (filterMode === "Card" || filterMode === "Label") {
+                    var filterTexts =
+                      filterMode === "Card"
+                        ? [card.name]
+                        : card.labels.map(function (label) {
+                            return label.name;
+                          });
+                    if (
+                      !matchesFilter(
+                        filterTexts,
+                        filterListsNames,
+                        chkANDORFilter,
+                      )
+                    )
+                      continue;
                   }
 
                   exportedCardsIDs.push(card.id);
@@ -2501,60 +2653,13 @@ async function loadData(
 
                   //Get all labels
                   var labels = [],
-                    jsonLabels = [],
-                    nAccepted = 0;
-                  if (
-                    card.labels.length <= 0 &&
-                    filterListsNames.length > 0 &&
-                    filterMode === "Label"
-                  ) {
-                    // filtering by label name: skip cards without labels
-                    accept = false;
-                    return true;
-                  }
-
-                  if (filterListsNames.length > 0 && filterMode === "Label")
-                    accept = false;
-
+                    jsonLabels = [];
                   $.each(card.labels, function (i, label) {
                     jsonLabels.push(label);
-                    if (label.name) {
-                      labels.push(label.name);
-                    } else {
-                      labels.push(label.color);
-                    }
-                    if (filterListsNames.length > 0 && filterMode === "Label") {
-                      for (var y = 0; y < filterListsNames.length; y++) {
-                        // if (accept)
-                        //     continue;
-                        if (
-                          !label.name
-                            .toLowerCase()
-                            .stringContains(
-                              filterListsNames[y].trim().toLowerCase(),
-                            )
-                        ) {
-                          accept = false;
-                        } else {
-                          nAccepted++;
-                          accept = true;
-                          break;
-                        }
-                      }
-                    }
+                    labels.push(label.name || label.color);
                   });
                   labels.sort();
                   jsonLabels = sortByKeyDesc(jsonLabels, "name");
-                  if (chkANDORFilter && filterMode === "Label") {
-                    // AND filter: must match all filters
-                    if (nAccepted < filterListsNames.length) accept = false;
-                    else accept = true;
-                  }
-                  if (!accept) {
-                    // filtering by label name
-                    // console.log('FILTER2 label filter skipping card ' + card.name);
-                    return true;
-                  }
 
                   if (bExportChecklists) {
                     //all checklists
@@ -2606,10 +2711,11 @@ async function loadData(
                               cItem.state = item.state;
                               cItem.idMember = item.idMember;
                               if (item.idMember !== null) {
-                                var m = await getMember(item.idMember);
-                                if (m !== null) {
-                                  cItem.memberInitials = m.fullName;
-                                }
+                                var m = await getMember(
+                                  memberCache,
+                                  item.idMember,
+                                );
+                                cItem.memberInitials = m ? m.fullName : "";
                               } else {
                                 cItem.memberInitials = "";
                               }
@@ -2658,10 +2764,12 @@ async function loadData(
 
                   if (bExportComments) {
                     //comments
-                    var commentsOnCard = await getCommentCardActions(
-                      idBoard,
-                      card.id,
-                    );
+                    var commentsOnCard = null;
+                    try {
+                      commentsOnCard = await getCommentCardActions(card);
+                    } catch (error) {
+                      reportProblem("comments", listName, error);
+                    }
                     if (commentsOnCard) {
                       // console.log('parsing comments');
                       // console.log('parse ' + commentsOnCard.length + ' comment actions for this card ' + JSON.stringify(commentsOnCard));
@@ -2798,10 +2906,14 @@ async function loadData(
                     }
                   } else {
                     //use the API to get the action created method
-                    var actionCreateCard = await getCreateCardAction(
-                      idBoard,
-                      card.id,
-                    );
+                    var actionCreateCard =
+                      needsCreator &&
+                      (await getCreateCardAction(
+                        boardActions,
+                        idBoard,
+                        boardName,
+                        card.id,
+                      ));
                     if (
                       actionCreateCard &&
                       actionCreateCard.memberCreator !== undefined
@@ -2862,11 +2974,15 @@ async function loadData(
                             : query[0].memberCreator.username;
                         datetimeDone = query[0].date;
                       } else {
-                        var actionMoveCard = await getMoveCardAction(
-                          idBoard,
-                          card.id,
-                          allnameListDone[nd].trim(),
-                        );
+                        var actionMoveCard =
+                          needsDone &&
+                          (await getMoveCardAction(
+                            boardActions,
+                            idBoard,
+                            boardName,
+                            card.id,
+                            allnameListDone[nd].trim(),
+                          ));
                         if (
                           actionMoveCard &&
                           actionMoveCard.memberCreator !== undefined
@@ -2951,26 +3067,26 @@ async function loadData(
                     shortLink: "https://trello.com/c/" + card.shortLink,
                     cardDescription:
                       exportFormat === "XLSX" && card.desc
-                        ? card.desc.substr(0, MAXCHARSPERCELL)
+                        ? fitCell(card.desc)
                         : card.desc,
                     checkLists:
                       exportFormat === "XLSX" &&
                       checkListsText !== undefined &&
                       checkListsText !== ""
-                        ? checkListsText.substr(0, MAXCHARSPERCELL)
+                        ? fitCell(checkListsText)
                         : checkListsText,
                     numberOfComments: numberOfComments,
                     comments:
                       exportFormat === "XLSX" &&
                       commentsText !== undefined &&
                       commentsText !== ""
-                        ? commentsText.substr(0, MAXCHARSPERCELL)
+                        ? fitCell(commentsText)
                         : commentsText,
                     attachments:
                       exportFormat === "XLSX" &&
                       attachmentsText !== undefined &&
                       attachmentsText !== ""
-                        ? attachmentsText.substr(0, MAXCHARSPERCELL)
+                        ? fitCell(attachmentsText)
                         : attachmentsText,
                     votes: card.idMembersVoted.length,
                     spent: spent,
@@ -3002,7 +3118,12 @@ async function loadData(
                   };
                   if (bExportCustomFields) {
                     // load custom fields values for card
-                    var cfVals = await loadCardCustomFields(card.id);
+                    var cfVals = [];
+                    try {
+                      cfVals = await loadCardCustomFields(card, boardName);
+                    } catch (error) {
+                      reportProblem("customFields", listName, error);
+                    }
 
                     cfVals.forEach(function (dv) {
                       rowData.customFields.push({
@@ -3033,63 +3154,13 @@ async function loadData(
                 }
               }
             } catch (error) {
-              console.error("Error: ", error);
-
-              // Handle specific errors
-              if (error.status === 403) {
-                // 403 can be Trello's rate limiting on heavy requests
-                $.growl.error({
-                  title: "Request Blocked (403)",
-                  message:
-                    'List "' +
-                    listName +
-                    '" could not be loaded. This may happen with large lists. Try selecting fewer columns or exporting fewer lists.',
-                  fixed: true,
-                  duration: 15000,
-                });
-              } else if (error.status === 429) {
-                $.growl.error({
-                  title: "Rate Limit Error",
-                  message:
-                    "Too many requests. Please wait a moment and try again with fewer items selected.",
-                  fixed: true,
-                  duration: 10000,
-                });
-              } else if (
-                error.status === 504 ||
-                error.statusText === "timeout"
-              ) {
-                $.growl.error({
-                  title: "Timeout Error",
-                  message:
-                    "Request timed out. Try exporting fewer cards or lists at once.",
-                  fixed: true,
-                  duration: 10000,
-                });
-              } else {
-                $.growl.error({
-                  title: "TrelloExport",
-                  message:
-                    error.statusText +
-                    " " +
-                    error.status +
-                    ": " +
-                    error.responseText,
-                  fixed: true,
-                });
-              }
+              reportProblem("list", listName, error);
             }
             // cards processing end
           } // end if (shouldProcessList)
         }
       } catch (error) {
-        console.error("Error: ", error);
-        $.growl.error({
-          title: "TrelloExport",
-          message:
-            error.statusText + " " + error.status + ": " + error.responseText,
-          fixed: true,
-        });
+        reportProblem("board", boardName, error);
       }
 
       // end loop boards
@@ -3105,10 +3176,22 @@ async function loadData(
     );
     console.log("The End. Now export.");
 
+    exportProgress.hide();
+    if (
+      exportProblems.length > 0 &&
+      !(await confirmIncompleteExport(exportProblems))
+    ) {
+      $.growl.warning({
+        title: "TrelloExport",
+        message: "Export cancelled, no file was created",
+      });
+      return;
+    }
+
     $.growl.notice({
       title: "TrelloExport",
       message:
-        "Done. Processed " +
+        "Creating the file: " +
         nProcessedLists +
         " lists and " +
         nProcessedCards +
@@ -3141,7 +3224,7 @@ async function loadData(
         break;
 
       case "HTML":
-        createHTMLExport(
+        await createHTMLExport(
           jsonComputedCards,
           bckHTMLCardInfo,
           bchkHTMLInlineImages,
@@ -3177,12 +3260,19 @@ async function loadData(
         break;
     }
   } catch (error) {
+    if (error.cancelled) {
+      $.growl.warning({ title: "TrelloExport", message: "Export cancelled" });
+      return;
+    }
     console.error("Error in loadData:", error);
     $.growl.error({
       title: "TrelloExport",
       message: "An error occurred while loading data: " + error.message,
       fixed: true,
     });
+  } finally {
+    exportProgress.hide();
+    TrelloApi.reset();
   }
   // End loadData
 }
@@ -4320,10 +4410,10 @@ async function createExcelExport(
 
   var now = new Date();
   var fileName =
-    "TrelloExport_" +
+    exportFilePrefix() +
     now.getFullYear() +
     dd(now.getMonth() + 1) +
-    dd(now.getUTCDate()) +
+    dd(now.getDate()) +
     dd(now.getHours()) +
     dd(now.getMinutes()) +
     dd(now.getSeconds()) +
@@ -4339,13 +4429,7 @@ async function createExcelExport(
   console.log("saving BLOB " + blob);
   saveAs(blob, fileName);
 
-  console.log("Done exporting " + fileName);
-
-  $.growl.notice({
-    title: "TrelloExport",
-    message: "Done. Downloading xlsx file " + fileName,
-    fixed: false,
-  });
+  notifyExported("xlsx", fileName);
 }
 
 function createMarkdownExport(
@@ -4520,10 +4604,10 @@ function createMarkdownExport(
 
   var now = new Date();
   var fileName =
-    "TrelloExport_" +
+    exportFilePrefix() +
     now.getFullYear() +
     dd(now.getMonth() + 1) +
-    dd(now.getUTCDate()) +
+    dd(now.getDate()) +
     dd(now.getHours()) +
     dd(now.getMinutes()) +
     dd(now.getSeconds()) +
@@ -4536,13 +4620,7 @@ function createMarkdownExport(
     fileName,
   );
 
-  console.log("Done exporting " + fileName);
-
-  $.growl.notice({
-    title: "TrelloExport",
-    message: "Done. Downloading markdown file " + fileName,
-    fixed: false,
-  });
+  notifyExported("markdown", fileName);
 }
 
 function createCSVExport(jsonComputedCards, bexportArchived) {
@@ -4600,10 +4678,10 @@ function createCSVExport(jsonComputedCards, bexportArchived) {
 
   var now = new Date();
   var fileName =
-    "TrelloExport_" +
+    exportFilePrefix() +
     now.getFullYear() +
     dd(now.getMonth() + 1) +
-    dd(now.getUTCDate()) +
+    dd(now.getDate()) +
     dd(now.getHours()) +
     dd(now.getMinutes()) +
     dd(now.getSeconds()) +
@@ -4616,13 +4694,7 @@ function createCSVExport(jsonComputedCards, bexportArchived) {
     fileName,
   );
 
-  console.log("Done exporting " + fileName);
-
-  $.growl.notice({
-    title: "TrelloExport",
-    message: "Done. Downloading markdown file " + fileName,
-    fixed: false,
-  });
+  notifyExported("CSV", fileName);
 }
 
 function isImage(name) {
@@ -4630,10 +4702,21 @@ function isImage(name) {
   return name.endsWith("jpg") || name.endsWith("jpeg") || name.endsWith("png");
 }
 
+/**
+ * The templates published on trapias.github.io have moved: the redirect has no CORS
+ * header, so Chrome blocks it. Saved settings and template sets may still use it.
+ */
+function currentTemplateUrl(url) {
+  return (url || "").replace(
+    /^https?:\/\/trapias\.github\.io\//,
+    "https://www.trapias.it/",
+  );
+}
+
 function loadTemplate(sUrl) {
   return new Promise(function (resolve, reject) {
     var xhr = new XMLHttpRequest();
-    xhr.open("GET", sUrl, true);
+    xhr.open("GET", currentTemplateUrl(sUrl), true);
     xhr.onload = function () {
       if (xhr.status == 200) {
         // console.log('loadTemplate loaded: ' + xhr.response);
@@ -4682,6 +4765,7 @@ function createHTMLExport(
   if (css === undefined || css === "" || css === null) {
     css = chrome.runtime.getURL("/templates/default.css"); // 'https://trapias.github.io/assets/TrelloExport/default.css';
   }
+  css = currentTemplateUrl(css);
   console.log("createHTMLExport css: " + css + ", templateURL: " + templateURL);
 
   var renderDATA = {
@@ -4714,7 +4798,7 @@ function createHTMLExport(
     }
   });
 
-  loadTemplate(templateURL).then(
+  return loadTemplate(templateURL).then(
     function (sTpl) {
       var template = Twig.twig({
         data: sTpl,
@@ -4722,10 +4806,10 @@ function createHTMLExport(
       var htmlBody = template.render({ data: renderDATA });
       var now = new Date();
       var fileName =
-        "TrelloExport_" +
+        exportFilePrefix() +
         now.getFullYear() +
         dd(now.getMonth() + 1) +
-        dd(now.getUTCDate()) +
+        dd(now.getDate()) +
         dd(now.getHours()) +
         dd(now.getMinutes()) +
         dd(now.getSeconds()) +
@@ -4741,16 +4825,15 @@ function createHTMLExport(
         fileName,
       );
 
-      console.log("Done exporting " + fileName);
-
-      $.growl.notice({
-        title: "TrelloExport",
-        message: "Done. Downloading HTML file " + fileName,
-        fixed: false,
-      });
+      notifyExported("HTML", fileName);
     },
     function (err) {
       console.error(err);
+      $.growl.error({
+        title: "TrelloExport",
+        message: "The HTML template could not be loaded, no file was created",
+        fixed: true,
+      });
     },
   );
 }
@@ -4895,10 +4978,10 @@ function createOPMLExport(jsonComputedCards, bExportCustomFields) {
   // console.log('OPML: ' + opml);
 
   var fileName =
-    "TrelloExport_" +
+    exportFilePrefix() +
     now.getFullYear() +
     dd(now.getMonth() + 1) +
-    dd(now.getUTCDate()) +
+    dd(now.getDate()) +
     dd(now.getHours()) +
     dd(now.getMinutes()) +
     dd(now.getSeconds()) +
@@ -4911,13 +4994,7 @@ function createOPMLExport(jsonComputedCards, bExportCustomFields) {
     fileName,
   );
 
-  console.log("Done exporting " + fileName);
-
-  $.growl.notice({
-    title: "TrelloExport",
-    message: "Done. Downloading OPML file " + fileName,
-    fixed: false,
-  });
+  notifyExported("OPML", fileName);
 }
 
 // Async version of loadData function with retry logic and rate limiting
